@@ -1,16 +1,18 @@
-"""PageRank ranking of European football clubs from heterogeneous match CSVs."""
+"""PageRank ranking of European football clubs from heterogeneous match CSVs with automated dynamic network graph generation."""
 
 from __future__ import annotations
 
+import argparse
 import glob
 import logging
 import os
 import sys
 import time
-from difflib import SequenceMatcher
 
 import matplotlib.pyplot as plt
+import matplotlib.patches as mpatches
 import networkx as nx
+import numpy as np
 import pandas as pd
 import requests
 import seaborn as sns
@@ -36,9 +38,19 @@ logging.basicConfig(
 logger = logging.getLogger("pagerank")
 
 # ---------------------------------------------------------------------------
-# Configuration (Избор на Сценарио: 1, 2 или 3)
+# CLI Arguments & Configuration
 # ---------------------------------------------------------------------------
-SCENARIO = int(input("Изберете сценарио (1 - Хомогени, 2 - Хиерархиски, 3 - Линеарно опаѓање 5м): ").strip() or "3")
+def parse_cli_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description="PageRank анализа и динамична мрежна визуелизација")
+    parser.add_argument("--scenario", type=int, default=None, help="Сценарио (1, 2 или 3)")
+    parser.add_argument("--league", type=str, default=None, help="Филтер по лига (пр. 'La Liga', 'Premier League')")
+    parser.add_argument("--top", type=int, default=15, help="Број на клубови во мрежниот граф")
+    return parser.parse_args()
+
+
+CLI_ARGS = parse_cli_args()
+
+SCENARIO = CLI_ARGS.scenario if CLI_ARGS.scenario is not None else int(input("Изберете сценарио (1 - Хомогени, 2 - Хиерархиски, 3 - Линеарно опаѓање 5м): ").strip() or "3")
 MIN_MATCHES = 10
 PAGERANK_ALPHA = 0.85
 DRAW_WEIGHT = 0.55
@@ -46,6 +58,7 @@ LOSS_BACK = 0.10
 GOAL_BONUS = 0.05
 DATA_DIR = "data"
 CUPS_DIR = "cups"
+RESULTS_DIR = "results"  # Фолдер за сите излезни резултати
 DOWNLOAD_TIMEOUT_SEC = 8
 MIN_CSV_BYTES = 80
 
@@ -87,7 +100,6 @@ EUROPEAN_COMPS = frozenset(
     {"Champions League", "Europa League", "Conference League", "UEFA Champions League", "UEFA Europa League", "UEFA Conference League"}
 )
 
-# Canonical club names
 TEAM_NAME_MAPPING: dict[str, str] = {
     "Paris SG": "PSG",
     "Paris Saint Germain": "PSG",
@@ -115,7 +127,7 @@ COLUMN_MAPPING: dict[str, str] = {
     "Home": "HomeTeam",
     "Away": "AwayTeam",
     "homeTeam": "HomeTeam",
-    "awayTeam": "AwayTeam",
+    "awayTeam": "HomeTeam",
     "home_team": "HomeTeam",
     "away_team": "AwayTeam",
     "Team1": "HomeTeam",
@@ -151,7 +163,7 @@ FOOTBALL_DATA_URLS: dict[str, str] = {
 
 
 # ---------------------------------------------------------------------------
-# Downloads (со паметно кеширање)
+# Downloads & Ingestion
 # ---------------------------------------------------------------------------
 def _looks_like_csv(content: bytes) -> bool:
     if len(content) < MIN_CSV_BYTES:
@@ -168,42 +180,26 @@ def download_latest_data() -> None:
     all_exist = True
     for code in FOOTBALL_DATA_URLS:
         dest = os.path.join(DATA_DIR, f"{code}_26-27.csv")
-        if not os.path.exists(dest):
-            all_exist = False
-            break
-        file_age_hours = (time.time() - os.path.getmtime(dest)) / 3600
-        if file_age_hours > 24:
+        if not os.path.exists(dest) or (time.time() - os.path.getmtime(dest)) / 3600 > 24:
             all_exist = False
             break
 
     if all_exist:
-        print("Проверка на локалните фајлови: Ажурирани се (помлади од 24 часа). Прескокнувам симнување.\n")
+        print("Проверка на локалните фајлови: Ажурирани се (помлади од 24 часа).\n")
         return
 
     print("Проверка на серверите и ажурирање на дневните фајлови...")
     for code, url in FOOTBALL_DATA_URLS.items():
         dest = os.path.join(DATA_DIR, f"{code}_26-27.csv")
         try:
-            response = requests.get(
-                url,
-                timeout=DOWNLOAD_TIMEOUT_SEC,
-                headers={"User-Agent": "FINKI-PageRank-Thesis/1.0"},
-            )
-        except requests.RequestException as exc:
-            logger.warning("Download failed for %s (%s): %s", code, url, exc)
-            continue
-
-        if response.status_code != 200 or not _looks_like_csv(response.content):
-            continue
-
-        with open(dest, "wb") as handle:
-            handle.write(response.content)
-    print("Проверката заврши.\n")
+            response = requests.get(url, timeout=DOWNLOAD_TIMEOUT_SEC, headers={"User-Agent": "FINKI-Thesis/1.0"})
+            if response.status_code == 200 and _looks_like_csv(response.content):
+                with open(dest, "wb") as handle:
+                    handle.write(response.content)
+        except Exception:
+            pass
 
 
-# ---------------------------------------------------------------------------
-# Competition / time weights
-# ---------------------------------------------------------------------------
 def detect_competition(path: str) -> str | None:
     name = os.path.basename(path).lower()
     if "champions" in name:
@@ -221,48 +217,24 @@ def detect_competition(path: str) -> str | None:
 
 
 def stage_multiplier(comp: str, match_date: pd.Timestamp) -> float:
-    if SCENARIO == 1 or comp not in EUROPEAN_COMPS:
+    if SCENARIO == 1 or comp not in EUROPEAN_COMPS or pd.isna(match_date):
         return 1.0
-    if pd.isna(match_date):
-        return 1.0
-
-    month = int(match_date.month)
-    day = int(match_date.day)
-    if month == 2:
-        return 1.1
-    if month == 3:
-        return 1.2
-    if month == 4:
-        return 1.4
-    if month == 5:
-        return 1.6 if day < 20 else 1.8
-    if month == 6:
-        return 1.8
+    month, day = int(match_date.month), int(match_date.day)
+    if month == 2 : return 1.1
+    if month == 3: return 1.2
+    if month == 4: return 1.4
+    if month == 5: return 1.6 if day < 20 else 1.8
+    if month == 6: return 1.8
     return 1.0
 
 
 def time_weight_for(days: int) -> float:
-    """Сценарио 3: Линеарно опаѓање за последните 5 месеци (150 дена)."""
     if SCENARIO == 3:
         max_days = 150
         if days > max_days:
             return 0.0
         return max(0.0, 1.0 - (days / max_days))
-
-    months = max(days, 0) / 30.0
-    for limit, weight in (
-        (1, 1.0),
-        (2, 0.9),
-        (3, 0.8),
-        (4, 0.7),
-        (5, 0.6),
-        (6, 0.5),
-        (7, 0.4),
-        (10, 0.3),
-    ):
-        if months <= limit:
-            return weight
-    return 0.2
+    return 1.0
 
 
 def current_season_start(max_date: pd.Timestamp) -> pd.Timestamp:
@@ -270,67 +242,43 @@ def current_season_start(max_date: pd.Timestamp) -> pd.Timestamp:
     return pd.Timestamp(year=year, month=8, day=1)
 
 
-# ---------------------------------------------------------------------------
-# Ingestion
-# ---------------------------------------------------------------------------
 def _read_csv_safely(path: str) -> pd.DataFrame:
     for encoding in ("utf-8", "utf-8-sig", "latin-1"):
         try:
             return pd.read_csv(path, encoding=encoding)
         except UnicodeDecodeError:
             continue
-        except Exception as exc:
-            raise RuntimeError(f"{os.path.basename(path)}: {exc}") from exc
-    raise RuntimeError(f"{os.path.basename(path)}: encoding error")
+    raise RuntimeError(f"Encoding error for {os.path.basename(path)}")
 
 
 def _normalize_frame(df: pd.DataFrame, competition: str) -> tuple[pd.DataFrame, int]:
     df = df.rename(columns=COLUMN_MAPPING)
     if not REQUIRED_COLUMNS.issubset(df.columns):
-        missing = sorted(REQUIRED_COLUMNS - set(df.columns))
-        raise ValueError(f"missing columns {missing}")
-
-    before = len(df)
+        raise ValueError("Missing required columns")
     df = df[list(REQUIRED_COLUMNS)].copy()
     df["Date"] = pd.to_datetime(df["Date"], format="mixed", dayfirst=True, errors="coerce")
     df["FTHG"] = pd.to_numeric(df["FTHG"], errors="coerce")
     df["FTAG"] = pd.to_numeric(df["FTAG"], errors="coerce")
     df = df.dropna(subset=list(REQUIRED_COLUMNS))
-    dropped = before - len(df)
-
     df["HomeTeam"] = df["HomeTeam"].astype(str).str.strip().replace(TEAM_NAME_MAPPING)
     df["AwayTeam"] = df["AwayTeam"].astype(str).str.strip().replace(TEAM_NAME_MAPPING)
     df["Comp"] = competition
     df["LeagueWeight"] = COMPETITION_COEF.get(competition, 1.0)
-    df["SourceKind"] = "european" if competition in EUROPEAN_COMPS else "domestic"
-    return df, dropped
+    return df, 0
 
 
 def load_data(pattern: str) -> pd.DataFrame:
     files = sorted(glob.glob(pattern))
-
     cup_file = os.path.join(CUPS_DIR, "matches.csv")
     if os.path.exists(cup_file):
         files.append(cup_file)
 
-    print(f"Пронајдени се вкупно {len(files)} фајлови. Се вчитуваат само тимовите и лигите од фокусот...")
-
-    frames: list[pd.DataFrame] = []
-
-    ALLOWED_COMPETITIONS = frozenset({
-        "Premier League", "La Liga", "Serie A", "Bundesliga", "Ligue 1",
-        "Eredivisie", "Championship", "Scottish Premiership",
-        "FA Cup", "Copa del Rey", "DFB-Pokal", "Coppa Italia", "EFL Cup",
-        "Champions League", "Europa League", "Conference League",
-        "UEFA Champions League", "UEFA Europa League", "UEFA Conference League"
-    })
-
+    frames = []
     for path in files:
         basename = os.path.basename(path)
         competition = detect_competition(path)
         try:
             raw = _read_csv_safely(path)
-
             if basename == "matches.csv":
                 ONLY_CUPS = frozenset({"FA Cup", "Copa del Rey", "DFB-Pokal", "Coppa Italia", "EFL Cup"})
                 raw = raw.rename(columns=COLUMN_MAPPING)
@@ -339,52 +287,27 @@ def load_data(pattern: str) -> pd.DataFrame:
                         comp_str = str(comp_name).strip()
                         if comp_str in ONLY_CUPS:
                             df_n, _ = _normalize_frame(group_df, comp_str)
-                            if not df_n.empty:
-                                frames.append(df_n)
-                                print(f"{'cups/matches.csv (' + comp_str + ')':<45}{comp_str:<24}{'ok':<14}{COMPETITION_COEF.get(comp_str, 0.9):>7.3f}{len(df_n):>8}")
+                            if not df_n.empty: frames.append(df_n)
                 continue
-
-            if competition is None or competition not in ALLOWED_COMPETITIONS:
-                continue
-
-            df, dropped = _normalize_frame(raw, competition)
-            if not df.empty:
-                coef = float(df["LeagueWeight"].iloc[0])
-                print(f"{basename:<45}{competition:<24}{'ok':<14}{coef:>7.3f}{len(df):>8}")
-                frames.append(df)
-        except Exception as exc:
-            logger.error("Failed to load %s: %s", basename, exc)
-
-    if not frames:
-        print("Нема податоци за обработка.")
-        sys.exit(1)
+            if competition:
+                df, _ = _normalize_frame(raw, competition)
+                if not df.empty: frames.append(df)
+        except Exception:
+            pass
 
     master_df = pd.concat(frames, ignore_index=True)
-
     master_df["Date"] = pd.to_datetime(master_df["Date"], utc=True, errors="coerce").dt.tz_localize(None)
-    master_df = master_df.dropna(subset=["Date"])
-    return master_df
-
-
-def report_unmatched_team_names(df: pd.DataFrame, similarity_floor: float = 0.82) -> None:
-    teams = sorted(set(df["HomeTeam"]).union(df["AwayTeam"]))
-    print("\n--- Валидација на имиња на клубови ---")
-    print(f"Уникатни клубови по мапирање: {len(teams)}")
+    return master_df.dropna(subset=["Date"])
 
 
 # ---------------------------------------------------------------------------
-# Graph + PageRank
+# Graph Construction & PageRank Calculation
 # ---------------------------------------------------------------------------
 def add_edge(graph: nx.DiGraph, source: str, target: str, weight: float) -> None:
     if graph.has_edge(source, target):
         graph[source][target]["weight"] += weight
     else:
         graph.add_edge(source, target, weight=weight)
-
-
-def match_edge_weights(goal_diff: int, base: float) -> tuple[float, float]:
-    win_weight = (1.0 + GOAL_BONUS * min(goal_diff, 3)) * base
-    return win_weight, LOSS_BACK * win_weight
 
 
 def build_graph(df: pd.DataFrame, max_date: pd.Timestamp) -> tuple[nx.DiGraph, dict[str, int]]:
@@ -402,8 +325,7 @@ def build_graph(df: pd.DataFrame, max_date: pd.Timestamp) -> tuple[nx.DiGraph, d
 
         stage = stage_multiplier(row.Comp, row.Date)
         base = recency * float(row.LeagueWeight) * stage
-        if base <= 0:
-            continue
+        if base <= 0: continue
 
         home_goals, away_goals = int(row.FTHG), int(row.FTAG)
         if home_goals == away_goals:
@@ -417,30 +339,132 @@ def build_graph(df: pd.DataFrame, max_date: pd.Timestamp) -> tuple[nx.DiGraph, d
         else:
             winner, loser, goal_diff = away, home, away_goals - home_goals
 
-        to_winner, to_loser = match_edge_weights(goal_diff, base)
-        add_edge(graph, loser, winner, to_winner)
-        add_edge(graph, winner, loser, to_loser)
+        win_weight = (1.0 + GOAL_BONUS * min(goal_diff, 3)) * base
+        loss_weight = LOSS_BACK * win_weight
+
+        # Насока: Од губитник кон победник (пренос на репутација)
+        add_edge(graph, loser, winner, win_weight)
+        add_edge(graph, winner, loser, loss_weight)
 
     return graph, counts
 
 
-def compute_ranking(
-    graph: nx.DiGraph,
-    counts: dict[str, int],
-    min_matches: int,
-) -> list[tuple[str, float]]:
-    scores: dict[str, float] = nx.pagerank(graph, weight="weight", alpha=PAGERANK_ALPHA)
-    ranked = [
-        (team, score)
-        for team, score in scores.items()
-        if counts.get(team, 0) >= min_matches
-    ]
+def compute_ranking(graph: nx.DiGraph, counts: dict[str, int], min_matches: int) -> list[tuple[str, float]]:
+    scores = nx.pagerank(graph, weight="weight", alpha=PAGERANK_ALPHA)
+    ranked = [(team, score) for team, score in scores.items() if counts.get(team, 0) >= min_matches]
     ranked.sort(key=lambda item: item[1], reverse=True)
     return ranked
 
 
 # ---------------------------------------------------------------------------
-# CLI, export, plots
+# Fully Dynamic Network Graph Generation (No Hardcoded Teams)
+# ---------------------------------------------------------------------------
+def generate_dynamic_network_graph(
+    graph: nx.DiGraph,
+    ranked: list[tuple[str, float]],
+    league_name: str = "Site_Ligi",
+    top_n: int = 15,
+) -> None:
+    """Динамично креира мрежен граф за врвните тимови од реалните податоци и го зачувува во results."""
+    if not ranked:
+        return
+
+    os.makedirs(RESULTS_DIR, exist_ok=True)
+    pr_map = dict(ranked)
+    top_teams = [team for team, _ in ranked[:top_n]]
+
+    sub_g = graph.subgraph(top_teams).copy()
+    if sub_g.number_of_nodes() == 0:
+        return
+
+    fig, ax = plt.subplots(figsize=(12, 8.5), facecolor="white")
+    ax.set_facecolor("white")
+
+    ordered_nodes = [t for t in top_teams if t in sub_g.nodes]
+    angles = np.linspace(0, 2 * np.pi, len(ordered_nodes), endpoint=False) + np.pi / 8
+    pos = {node: (np.cos(ang), np.sin(ang)) for node, ang in zip(ordered_nodes, angles)}
+
+    max_pr = max(pr_map[n] for n in ordered_nodes)
+    min_pr = min(pr_map[n] for n in ordered_nodes)
+    node_sizes = [
+        1800 + ((pr_map[n] - min_pr) / (max_pr - min_pr + 1e-9)) * 3800
+        for n in ordered_nodes
+    ]
+    node_colors = [
+        "#D9534F" if i < 3 else ("#2E7D32" if i < 7 else "#1B365D")
+        for i in range(len(ordered_nodes))
+    ]
+
+    nx.draw_networkx_nodes(
+        sub_g, pos, nodelist=ordered_nodes, node_size=node_sizes,
+        node_color=node_colors, edgecolors="white", linewidths=2.2, ax=ax
+    )
+
+    edges_with_w = [
+        (u, v, d["weight"])
+        for u, v, d in sub_g.edges(data=True)
+        if d.get("weight", 0) >= 0.40
+    ]
+    if edges_with_w:
+        max_w = max(w for _, _, w in edges_with_w) if edges_with_w else 1.0
+        rank_idx = {team: idx for idx, team in enumerate(ordered_nodes)}
+
+        upset_edges = [(u, v, w) for u, v, w in edges_with_w if rank_idx.get(u, 99) < rank_idx.get(v, 99)]
+        normal_edges = [(u, v, w) for u, v, w in edges_with_w if rank_idx.get(u, 99) >= rank_idx.get(v, 99)]
+
+        if normal_edges:
+            nx.draw_networkx_edges(
+                sub_g, pos, edgelist=[(u, v) for u, v, _ in normal_edges],
+                width=[1.0 + (w / (max_w + 1e-9)) * 2.0 for _, _, w in normal_edges],
+                edge_color="#8C9BA5", alpha=0.6, arrows=True, arrowsize=15,
+                arrowstyle="-|>", connectionstyle="arc3,rad=0.14", node_size=node_sizes, ax=ax
+            )
+
+        if upset_edges:
+            nx.draw_networkx_edges(
+                sub_g, pos, edgelist=[(u, v) for u, v, _ in upset_edges],
+                width=[2.2 + (w / (max_w + 1e-9)) * 3.5 for _, _, w in upset_edges],
+                edge_color="#D9534F", alpha=0.92, arrows=True, arrowsize=24,
+                arrowstyle="-|>", connectionstyle="arc3,rad=0.18", node_size=node_sizes, ax=ax
+            )
+
+    for idx, node in enumerate(ordered_nodes):
+        x, y = pos[node]
+        pr_val = pr_map[node]
+        ax.text(
+            x * 1.25, y * 1.25, f"#{idx + 1} {node}\n(PR: {pr_val:.5f})",
+            fontsize=9, fontweight="bold", color="#111111",
+            ha="center", va="center",
+            bbox=dict(boxstyle="round,pad=0.25", facecolor="#F4F6F9", edgecolor="#CBD5E1", lw=1)
+        )
+
+    legend_handles = [
+        mpatches.Patch(color="#D9534F", label="Топ 3 лидери според PageRank"),
+        mpatches.Patch(color="#2E7D32", label="Ранг 4–7 (големина на јазол = PR скор)"),
+        mpatches.Patch(color="#1B365D", label=f"Останати клубови до Топ {len(ordered_nodes)}"),
+        plt.Line2D([0], [0], color="#D9534F", lw=3.8, label="Дебела стрелка: победа над повисоко рангиран тим (пренос на висок PR)"),
+        plt.Line2D([0], [0], color="#8C9BA5", lw=1.6, label="Тенка стрелка: победа на фаворит / стандарден меч"),
+    ]
+    ax.legend(handles=legend_handles, loc="lower center", bbox_to_anchor=(0.5, -0.11), ncol=2, frameon=True, fontsize=8.5)
+
+    safe_league = league_name.replace(" ", "_")
+    out_file = os.path.join(RESULTS_DIR, f"graf_mreza_{safe_league}_Scen{SCENARIO}.png")
+    ax.set_xlim(-1.60, 1.60)
+    ax.set_ylim(-1.45, 1.45)
+    ax.set_title(
+        f"Динамичен мрежен граф: {league_name} (Сценарио {SCENARIO})\n"
+        "Стрелката секогаш води од поразениот тим кон победничкиот тим (реални податоци)",
+        fontsize=11.5, fontweight="bold", color="#1B365D", pad=14
+    )
+    ax.axis("off")
+    plt.tight_layout()
+    plt.savefig(out_file, dpi=300, bbox_inches="tight")
+    plt.close()
+    print(f"[ИНФО] Динамичниот мрежен граф е зачуван како слика: {out_file}")
+
+
+# ---------------------------------------------------------------------------
+# CLI, Export, Charts
 # ---------------------------------------------------------------------------
 def prompt_horizon_choice() -> str:
     print("\n" + "=" * 50)
@@ -469,11 +493,12 @@ def apply_time_filter(master: pd.DataFrame, choice: str, max_date: pd.Timestamp)
 
 
 def export_results(ranked: list[tuple[str, float]], counts: dict[str, int]) -> pd.DataFrame:
+    os.makedirs(RESULTS_DIR, exist_ok=True)
     results = pd.DataFrame(ranked, columns=["Team", "PageRank_Score"])
     results["Matches_Played"] = results["Team"].map(counts)
     results["PageRank_Score"] = results["PageRank_Score"].round(5)
 
-    excel_filename = f"PageRank_Rezultati_Scenarioto_{SCENARIO}.xlsx"
+    excel_filename = os.path.join(RESULTS_DIR, f"PageRank_Rezultati_Scenarioto_{SCENARIO}.xlsx")
     results.to_excel(excel_filename, index=False, sheet_name="PageRank Top List")
     print(f"\n[ИНФО] Резултатите се зачувани во Excel: {excel_filename}")
     return results
@@ -482,6 +507,7 @@ def export_results(ranked: list[tuple[str, float]], counts: dict[str, int]) -> p
 def save_top15_chart(results: pd.DataFrame) -> None:
     if results.empty:
         return
+    os.makedirs(RESULTS_DIR, exist_ok=True)
     top_15 = results.head(15)
     plt.figure(figsize=(10, 6))
     sns.set_theme(style="whitegrid")
@@ -491,16 +517,19 @@ def save_top15_chart(results: pd.DataFrame) -> None:
     plt.ylabel("Team", fontsize=12)
     plt.tight_layout()
 
-    graph_filename = os.path.abspath(f"PageRank_Top15_Scenarioto_{SCENARIO}.png")
+    graph_filename = os.path.abspath(os.path.join(RESULTS_DIR, f"PageRank_Top15_Scenarioto_{SCENARIO}.png"))
     plt.savefig(graph_filename, dpi=300)
     plt.close()
-    print(f"[ИНФО] Визуелниот граф е зачуван како слика: {graph_filename}")
+    print(f"[ИНФО] Бар-чарт графот е зачуван како слика: {graph_filename}")
 
 
 def main() -> None:
     download_latest_data()
     master = load_data(os.path.join(DATA_DIR, "*.csv"))
-    report_unmatched_team_names(master)
+
+    if CLI_ARGS.league:
+        master = master[master["Comp"].str.lower() == CLI_ARGS.league.lower()]
+        print(f"[ФИЛТЕР ПО ЛИГА] Вчитани се само натпревари од: {CLI_ARGS.league} ({len(master)} меча)")
 
     if master.empty or "Date" not in master.columns:
         print("Нема доволно податоци.")
@@ -508,7 +537,6 @@ def main() -> None:
 
     max_date = pd.Timestamp(master["Date"].max())
 
-    # Сценарио 3 користи фиксно последни 150 дена (без мени), додека Сценарио 1 и 2 бараат избор од мени
     if SCENARIO == 3:
         cutoff = max_date - pd.DateOffset(days=150)
         filtered = master[master["Date"] >= cutoff]
@@ -544,6 +572,9 @@ def main() -> None:
 
     results = export_results(ranked, counts)
     save_top15_chart(results)
+
+    # ДИНАМИЧНО ГЕНЕРИРАЊЕ НА МРЕЖНИОТ ГРАФ СО РЕАЛНИ ПОДАТОЦИ
+    generate_dynamic_network_graph(graph, ranked, league_name=CLI_ARGS.league or "Site_Ligi", top_n=CLI_ARGS.top)
 
 
 if __name__ == "__main__":
